@@ -5,12 +5,10 @@ import torch.nn as nn
 from transformers import AutoTokenizer, AutoModel
 from baseline import DictionaryBaseline, evaluate_exact_match
 
-# Держим кэш на диске D:
 os.environ.setdefault("HF_HOME", r"D:\hf_cache")
 
 
 class EncoderExtractor(nn.Module):
-    # Та же архитектура модели с двумя головами для загрузки весов из чекпоинта
     def __init__(self, model_name: str, num_brands: int, num_models: int) -> None:
         super().__init__()
         self.encoder = AutoModel.from_pretrained(model_name, cache_dir=r"D:\hf_cache")
@@ -21,22 +19,59 @@ class EncoderExtractor(nn.Module):
 
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor):
         outputs = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
-        hidden_states = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
+        hidden_states = (
+            outputs.last_hidden_state
+            if hasattr(outputs, "last_hidden_state")
+            else outputs[0]
+        )
         cls_emb = self.dropout(hidden_states[:, 0, :])
         return self.brand_head(cls_emb), self.model_head(cls_emb)
 
 
-def evaluate_encoder(test_df: pd.DataFrame, checkpoint_path: str = "artifacts/encoder_model/checkpoint.pt", max_len: int = 64) -> pd.DataFrame:
+def compute_f1_scores(y_true: list[str], y_pred: list[str]) -> dict[str, float]:
+    # Считаем Macro F1 и Weighted F1 для оценки качества при дисбалансе классов
+    labels = sorted(set(y_true) | set(y_pred))
+    if not labels:
+        return {"macro_f1": 0.0, "weighted_f1": 0.0}
+
+    total = len(y_true)
+    f1_per_label: list[float] = []
+    weights: list[int] = []
+
+    for label in labels:
+        tp = sum(1 for t, p in zip(y_true, y_pred) if t == label and p == label)
+        fp = sum(1 for t, p in zip(y_true, y_pred) if t != label and p == label)
+        fn = sum(1 for t, p in zip(y_true, y_pred) if t == label and p != label)
+
+        precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+
+        support = sum(1 for t in y_true if t == label)
+        f1_per_label.append(f1)
+        weights.append(support)
+
+    macro_f1 = sum(f1_per_label) / len(f1_per_label)
+    weighted_f1 = (
+        sum(f1 * w for f1, w in zip(f1_per_label, weights)) / total if total > 0 else 0.0
+    )
+    return {"macro_f1": macro_f1, "weighted_f1": weighted_f1}
+
+
+def evaluate_encoder(
+    test_df: pd.DataFrame,
+    checkpoint_path: str = "artifacts/encoder_model/checkpoint.pt",
+    max_len: int = 64,
+) -> pd.DataFrame:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
-    # Загружаем сохраненный чекпоинт со словарями и весами
+
     checkpoint = torch.load(checkpoint_path, map_location=device)
     model_name = checkpoint["model_name"]
     brands = checkpoint["brands"]
     models = checkpoint["models"]
 
     tokenizer = AutoTokenizer.from_pretrained(model_name, cache_dir=r"D:\hf_cache")
-    
+
     model = EncoderExtractor(model_name, len(brands), len(models)).to(device)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
@@ -44,7 +79,6 @@ def evaluate_encoder(test_df: pd.DataFrame, checkpoint_path: str = "artifacts/en
     pred_brands = []
     pred_models = []
 
-    # Прогоняем каждый тестовый отзыв через модель
     for text in test_df["text"].astype(str):
         tokens = tokenizer.tokenize(text)
         max_body_len = max(1, max_len - 2)
@@ -79,32 +113,70 @@ def evaluate_encoder(test_df: pd.DataFrame, checkpoint_path: str = "artifacts/en
     return result_df
 
 
+def build_summary_metrics(preds_df: pd.DataFrame) -> dict[str, float]:
+    exact = evaluate_exact_match(preds_df)
+    brand_f1 = compute_f1_scores(
+        preds_df["brand"].astype(str).tolist(),
+        preds_df["pred_brand"].astype(str).tolist(),
+    )
+    model_f1 = compute_f1_scores(
+        preds_df["model"].astype(str).tolist(),
+        preds_df["pred_model"].astype(str).tolist(),
+    )
+    return {
+        "joint_acc (main)": exact["joint_accuracy"],
+        "brand_acc": exact["brand_accuracy"],
+        "model_acc": exact["model_accuracy"],
+        "brand_macro_f1": brand_f1["macro_f1"],
+        "brand_weighted_f1": brand_f1["weighted_f1"],
+        "model_macro_f1": model_f1["macro_f1"],
+        "model_weighted_f1": model_f1["weighted_f1"],
+    }
+
+
+def print_error_analysis(preds_df: pd.DataFrame, max_errors: int = 10) -> None:
+    errors = preds_df[
+        (preds_df["brand"] != preds_df["pred_brand"])
+        | (preds_df["model"] != preds_df["pred_model"])
+    ]
+    print(f"\n=== АНАЛИЗ ОШИБОК (всего ошибочных строк: {len(errors)} из {len(preds_df)}) ===")
+    for idx, (_, row) in enumerate(errors.head(max_errors).iterrows(), start=1):
+        short_text = str(row["text"]).replace("\n", " ")[:110]
+        reason = "Дисбаланс классов / редкий класс или разговорное упоминание"
+        if row["brand"] == "Unknown" and row["pred_brand"] != "Unknown":
+            reason = "Ложное срабатывание (модель предсказала бренд там, где в разметке Unknown)"
+        elif row["brand"] != "Unknown" and row["pred_brand"] == "Unknown":
+            reason = "Пропуск упоминания бренда (редкий класс / шум в тексте)"
+        elif row["model"] != row["pred_model"]:
+            reason = "Ошибка определения модели (высокая вариативность или редкий класс)"
+
+        print(
+            f"{idx}. true=({row['brand']}, {row['model']}) -> "
+            f"pred=({row['pred_brand']}, {row['pred_model']}) | "
+            f"причина: {reason} | текст: \"{short_text}...\""
+        )
+
+
 if __name__ == "__main__":
     train_data = pd.read_csv("data/splits/train.csv")
     test_data = pd.read_csv("data/splits/test.csv")
 
-    print("=== Сравнение моделей на тестовой выборке ===")
-
-    # 1. Считаем Baseline
     baseline = DictionaryBaseline()
     baseline.fit(train_data)
     baseline_preds = baseline.predict(test_data)
-    baseline_metrics = evaluate_exact_match(baseline_preds)
+    base_summary = build_summary_metrics(baseline_preds)
 
-    print("\n[Baseline (Dictionary)]:")
-    for k, v in baseline_metrics.items():
-        print(f"  {k}: {v:.2f}")
+    summary_rows = [{"Model": "DictionaryBaseline", **base_summary}]
 
-    # 2. Считаем Encoder-модель
+    encoder_preds = None
     if os.path.exists("artifacts/encoder_model/checkpoint.pt"):
         encoder_preds = evaluate_encoder(test_data)
-        encoder_metrics = evaluate_exact_match(encoder_preds)
+        enc_summary = build_summary_metrics(encoder_preds)
+        summary_rows.append({"Model": "RuBERT (fine-tuned)", **enc_summary})
 
-        print("\n[Encoder Model (RuBERT fine-tuned)]:")
-        for k, v in encoder_metrics.items():
-            print(f"  {k}: {v:.2f}")
-        
-        print("\Предсказания Encoder-модели на тесте:")
-        print(encoder_preds[["text", "brand", "pred_brand", "model", "pred_model"]])
-    else:
-        print("\nЧекпоинт не найден. Сначала запустите python src/train.py")
+    summary_df = pd.DataFrame(summary_rows).set_index("Model")
+    print("=== СВОДНАЯ ТАБЛИЦА МЕТРИК НА ТЕСТЕ ===")
+    print(summary_df.round(3).to_string())
+
+    if encoder_preds is not None:
+        print_error_analysis(encoder_preds, max_errors=10)
