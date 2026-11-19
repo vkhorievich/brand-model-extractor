@@ -78,11 +78,12 @@ class EncoderExtractor(nn.Module):
 
 def train_model(
     model_name: str = "DeepPavlov/rubert-base-cased",
-    epochs: int = 3,
+    epochs: int = 10,
     batch_size: int = 2,
-    lr: float = 2e-4,
+    lr: float = 5e-5,
     save_dir: str = "artifacts/encoder_model",
 ) -> None:
+    
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Устройство для обучения: {device}")
 
