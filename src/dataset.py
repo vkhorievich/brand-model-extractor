@@ -1,46 +1,128 @@
 import os
+import re
 import pandas as pd
 from sklearn.model_selection import train_test_split
 
+# Словарь брендов (с вариантами написания) и моделей для разметки реальных отзывов
+BRAND_ALIASES: dict[str, list[str]] = {
+    "Samsung": ["samsung", "самсунг"],
+    "Apple": ["apple", "эппл", "эпл"],
+    "Xiaomi": ["xiaomi", "сяоми", "ксиоми"],
+    "POCO": ["poco", "поко"],
+    "Realme": ["realme", "реалми"],
+    "Huawei": ["huawei", "хуавей"],
+    "Honor": ["honor", "хонор"],
+    "Sony": ["sony", "сони"],
+    "JBL": ["jbl", "джейбиэль", "жбл"],
+    "ASUS": ["asus", "асус"],
+    "Lenovo": ["lenovo", "леново"],
+    "Dyson": ["dyson", "дайсон"],
+    "LG": ["lg", "элджи", "лдж"],
+    "Philips": ["philips", "филипс"],
+    "Bosch": ["bosch", "бош"],
+    "Redmi": ["redmi", "редми"],
+}
 
-def build_sample_dataset() -> pd.DataFrame:
-    # Набор примеров отзывов с брендом и моделью для отладки пайплайна и анализа ошибок
-    rows = [
-        {"text": "Купил телефон Samsung Galaxy S23 в интернет-магазине, экран яркий и плавный.", "brand": "Samsung", "model": "Galaxy S23"},
-        {"text": "Ноутбук Apple MacBook Pro 14 работает отлично, батарея держит целый день.", "brand": "Apple", "model": "MacBook Pro 14"},
-        {"text": "Xiaomi Redmi Note 12 шустрый за свои деньги, но камера вечером середнячок.", "brand": "Xiaomi", "model": "Redmi Note 12"},
-        {"text": "Смартфон Apple iPhone 15 Pro хорошо снимает видео, корпус греется под нагрузкой.", "brand": "Apple", "model": "iPhone 15 Pro"},
-        {"text": "Взял планшет Samsung Galaxy Tab S9 для конспектов — стилус супер.", "brand": "Samsung", "model": "Galaxy Tab S9"},
-        {"text": "Пылесос Dyson V15 Detect мощно тянет шерсть, но шумноват на турборежиме.", "brand": "Dyson", "model": "V15 Detect"},
-        {"text": "Наушники Sony WH-1000XM5 отлично гасят гул в метро и самолёте.", "brand": "Sony", "model": "WH-1000XM5"},
-        {"text": "Пользуюсь ASUS ROG Zephyrus G14 для учёбы и игр, компактный и мощный.", "brand": "ASUS", "model": "ROG Zephyrus G14"},
-        {"text": "Кофемашина DeLonghi Magnifica S варит вкусный эспрессо каждое утро.", "brand": "DeLonghi", "model": "Magnifica S"},
-        {"text": "Монитор LG UltraGear 27GP850 порадовал герцовкой и цветопередачей.", "brand": "LG", "model": "UltraGear 27GP850"},
-        {"text": "Часы Garmin Forerunner 265 точно считают пульс на пробежках.", "brand": "Garmin", "model": "Forerunner 265"},
-        {"text": "Консоль Sony PlayStation 5 Slim тихая, геймпад DualSense нравится.", "brand": "Sony", "model": "PlayStation 5 Slim"},
-        {"text": "Смартфон Google Pixel 8 делает отличные фото ночью, связь стабильная.", "brand": "Google", "model": "Pixel 8"},
-        {"text": "Ноутбук Lenovo ThinkPad X1 Carbon лёгкий, клавиатура очень удобная для кода.", "brand": "Lenovo", "model": "ThinkPad X1 Carbon"},
-        {"text": "Фен Dyson Supersonic быстро сушит волосы и не перегревает.", "brand": "Dyson", "model": "Supersonic"},
-        {"text": "Взял телевизор Samsung Neo QLED QN90C — картинка сочная даже днём.", "brand": "Samsung", "model": "Neo QLED QN90C"},
-        {"text": "Планшет Apple iPad Air M2 отлично подходит для заметок и монтажа.", "brand": "Apple", "model": "iPad Air M2"},
-        {"text": "Робот-пылесос Roborock S8 Pro Ultra сам моет швабру и строит карту квартиры.", "brand": "Roborock", "model": "S8 Pro Ultra"},
-    ]
-    return pd.DataFrame(rows)
+BRAND_MODELS: dict[str, list[str]] = {
+    "Samsung": ["galaxy s23", "galaxy s24", "galaxy a54", "galaxy a55", "galaxy buds", "galaxy tab"],
+    "Apple": ["iphone 15", "iphone 14", "iphone 13", "iphone 11", "айфон", "airpods pro", "airpods", "macbook", "ipad"],
+    "Xiaomi": ["redmi note 12", "redmi note 13", "redmi buds", "mi band", "smart band", "редми"],
+    "POCO": ["poco x6", "poco f5", "poco m5"],
+    "Realme": ["realme 11", "realme 12", "buds air", "gt neo"],
+    "Huawei": ["freebuds", "matebook", "watch gt", "pura 70"],
+    "Honor": ["magicbook", "choice earbuds", "honor 90", "x8b"],
+    "Sony": ["wh-1000xm5", "wh-1000xm4", "wf-1000xm5", "playstation 5", "ps5", "dualsense"],
+    "JBL": ["tune 510bt", "tune 720bt", "charge 5", "flip 6", "wave buds", "tune", "charge", "flip"],
+    "ASUS": ["rog zephyrus", "tuf gaming", "zenbook", "vivobook"],
+    "Lenovo": ["thinkpad", "legion", "ideapad", "yoga"],
+    "Dyson": ["v15", "v11", "supersonic", "airwrap"],
+    "LG": ["ultragear", "oled", "nanocell"],
+    "Philips": ["oneblade", "sonicare", "series 5000"],
+    "Bosch": ["series 6", "series 4", "unlimited"],
+    "Redmi": ["note 12", "note 13", "buds", "redmi"],
+}
 
 
-def prepare_splits(
-    df: pd.DataFrame,
+def _build_review_text(row: pd.Series) -> str:
+    parts: list[str] = []
+    for col in ("text", "pros", "cons"):
+        if col in row and pd.notna(row[col]):
+            val = str(row[col]).strip()
+            if val and val.lower() not in ("nan", "none", "нет", "минусов нет", "плюсов нет"):
+                parts.append(val)
+    combined = " | ".join(parts) if parts else ""
+    return re.sub(r"\s+", " ", combined).strip()
+
+
+def _extract_mentions(text: str) -> tuple[str, str]:
+    low = text.lower()
+    found_brand = "Unknown"
+
+    for brand, aliases in BRAND_ALIASES.items():
+        for alias in aliases:
+            if re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", low):
+                found_brand = brand
+                break
+        if found_brand != "Unknown":
+            break
+
+    found_model = "Unknown"
+    search_pool = (
+        BRAND_MODELS[found_brand]
+        if found_brand in BRAND_MODELS
+        else [m for models in BRAND_MODELS.values() for m in models]
+    )
+    for model in sorted(search_pool, key=len, reverse=True):
+        if re.search(rf"(?<!\w){re.escape(model)}(?!\w)", low):
+            found_model = model
+            break
+
+    return found_brand, found_model
+
+
+def prepare_from_raw_csv(
+    raw_csv_path: str = "data/raw_reviews.csv",
     data_dir: str = "data",
+    max_scan_rows: int = 5000,
+    target_rows: int = 300,
     random_state: int = 42,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     os.makedirs(data_dir, exist_ok=True)
     splits_dir = os.path.join(data_dir, "splits")
     os.makedirs(splits_dir, exist_ok=True)
 
+    raw_df = pd.read_csv(raw_csv_path)
+    if len(raw_df) > max_scan_rows:
+        raw_df = raw_df.sample(n=max_scan_rows, random_state=random_state)
+
+    matched_records = []
+    fallback_records = []
+
+    for _, row in raw_df.iterrows():
+        text = _build_review_text(row)
+        if not text:
+            continue
+        brand, model = _extract_mentions(text)
+        rec = {
+            "text": text,
+            "brand": brand,
+            "model": model,
+            "category": row["category"] if "category" in raw_df.columns else "unknown",
+        }
+        if brand != "Unknown" or model != "Unknown":
+            matched_records.append(rec)
+        else:
+            fallback_records.append(rec)
+
+    # Формируем выборку: в приоритете отзывы с найденными брендами/моделями
+    combined = matched_records + fallback_records
+    df = pd.DataFrame(combined).drop_duplicates(subset=["text"]).reset_index(drop=True)
+    if len(df) > target_rows:
+        df = df.iloc[:target_rows].reset_index(drop=True)
+
     full_path = os.path.join(data_dir, "reviews_dataset.csv")
     df.to_csv(full_path, index=False, encoding="utf-8")
 
-    # Делим на train (70%), val (15%) и test (15%) с фиксированным seed для воспроизводимости
     train_df, temp_df = train_test_split(df, test_size=0.3, random_state=random_state)
     val_df, test_df = train_test_split(temp_df, test_size=0.5, random_state=random_state)
 
@@ -52,7 +134,5 @@ def prepare_splits(
 
 
 if __name__ == "__main__":
-    dataset_df = build_sample_dataset()
-    train_d, val_d, test_d = prepare_splits(dataset_df)
-    print(f"Всего записей: {len(dataset_df)}")
-    print(f"Размеры сплитов -> train: {len(train_d)}, val: {len(val_d)}, test: {len(test_d)}")
+    tr, va, te = prepare_from_raw_csv()
+    print(f"Готово! Сплиты -> train: {len(tr)}, val: {len(va)}, test: {len(te)}")
