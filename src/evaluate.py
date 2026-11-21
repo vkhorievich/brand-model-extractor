@@ -11,7 +11,7 @@ os.environ.setdefault("HF_HOME", r"D:\hf_cache")
 class EncoderExtractor(nn.Module):
     def __init__(self, model_name: str, num_brands: int, num_models: int) -> None:
         super().__init__()
-        self.encoder = AutoModel.from_pretrained(model_name, cache_dir=r"D:\hf_cache")
+        self.encoder = AutoModel.from_pretrained(model_name, cache_dir=os.getenv("HF_HOME", r"D:\hf_cache"))
         hidden_size = self.encoder.config.hidden_size
         self.dropout = nn.Dropout(0.2)
         self.brand_head = nn.Linear(hidden_size, num_brands)

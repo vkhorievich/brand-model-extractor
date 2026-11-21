@@ -8,6 +8,8 @@ services:
       - MODEL_CHECKPOINT_PATH=/app/artifacts/encoder_model/checkpoint.pt
       - MODEL_MAX_LEN=64
       - HF_HOME=/app/.hf_cache
+    volumes:
+      - ./logs:/app/logs
 
   web:
     build: .

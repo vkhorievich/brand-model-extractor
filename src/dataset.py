@@ -84,7 +84,7 @@ def prepare_from_raw_csv(
     raw_csv_path: str = "data/raw_reviews.csv",
     data_dir: str = "data",
     max_scan_rows: int = 5000,
-    target_rows: int = 300,
+    target_rows: int = 800,
     random_state: int = 42,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     os.makedirs(data_dir, exist_ok=True)

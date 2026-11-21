@@ -1,5 +1,9 @@
+import json
 import os
+import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+
 import torch
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
@@ -7,14 +11,17 @@ from transformers import AutoTokenizer
 
 from src.evaluate import EncoderExtractor
 
+# Кэш по умолчанию держим на D:, внутри Docker переопределится через HF_HOME
 os.environ.setdefault("HF_HOME", r"D:\hf_cache")
 
 CHECKPOINT_PATH = os.getenv("MODEL_CHECKPOINT_PATH", "artifacts/encoder_model/checkpoint.pt")
 MAX_LEN = int(os.getenv("MODEL_MAX_LEN", "64"))
 
+# Глобальный словарь для хранения загруженной модели и токенизатора в памяти
 model_state: dict = {}
 
 
+# Схемы валидации входных и выходных данных (автоматически попадут в OpenAPI /docs)
 class PredictRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=5000, description="Текст отзыва на русском языке")
 
@@ -34,6 +41,7 @@ class HealthResponse(BaseModel):
 
 
 def _predict_single(text: str) -> PredictResponse:
+    # Если веса не подгрузились на старте, отдаём 503 вместо падения сервера
     if not model_state.get("loaded"):
         raise HTTPException(status_code=503, detail="Модель не загружена")
 
@@ -43,6 +51,7 @@ def _predict_single(text: str) -> PredictResponse:
     models: list[str] = model_state["models"]
     device: torch.device = model_state["device"]
 
+    # Токенизируем вручную и режем до MAX_LEN с учётом [CLS] и [SEP]
     tokens = tokenizer.tokenize(text)
     max_body_len = max(1, MAX_LEN - 2)
     tokens = tokens[:max_body_len]
@@ -62,6 +71,7 @@ def _predict_single(text: str) -> PredictResponse:
     input_ids_tensor = torch.tensor([token_ids], dtype=torch.long).to(device)
     mask_tensor = torch.tensor([attn_mask], dtype=torch.long).to(device)
 
+    # Инференс без расчёта градиентов + softmax для получения уверенности модели
     with torch.no_grad():
         b_logits, m_logits = model(input_ids_tensor, mask_tensor)
         b_probs = torch.softmax(b_logits, dim=-1)[0]
@@ -80,6 +90,7 @@ def _predict_single(text: str) -> PredictResponse:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Загружаем чекпоинт один раз при старте сервиса, чтобы не читать веса на каждый запрос
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model_state["device"] = device
     model_state["loaded"] = False
@@ -90,7 +101,8 @@ async def lifespan(app: FastAPI):
         brands = checkpoint["brands"]
         models = checkpoint["models"]
 
-        tokenizer = AutoTokenizer.from_pretrained(model_name, cache_dir=r"D:\hf_cache")
+        cache_dir = os.getenv("HF_HOME", r"D:\hf_cache")
+        tokenizer = AutoTokenizer.from_pretrained(model_name, cache_dir=cache_dir)
         model = EncoderExtractor(model_name, len(brands), len(models)).to(device)
         model.load_state_dict(checkpoint["model_state_dict"])
         model.eval()
@@ -115,6 +127,7 @@ app = FastAPI(
 
 @app.get("/health", response_model=HealthResponse)
 def health_check() -> HealthResponse:
+    # Проверка состояния сервиса и готовности модели
     return HealthResponse(
         status="ok" if model_state.get("loaded") else "degraded",
         model_loaded=bool(model_state.get("loaded")),
@@ -128,4 +141,21 @@ def predict(payload: PredictRequest) -> PredictResponse:
     cleaned = payload.text.strip()
     if not cleaned:
         raise HTTPException(status_code=422, detail="Текст отзыва не должен быть пустым")
-    return _predict_single(cleaned)
+
+    # Замеряем время инференса для логирования и анализа производительности
+    start_time = time.perf_counter()
+    result = _predict_single(cleaned)
+    elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+
+    # Пишем запрос, ответ и время обработки в JSONL — удобно для дальнейшего анализа
+    os.makedirs("logs", exist_ok=True)
+    log_entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "request_text": cleaned,
+        "response": result.model_dump(),
+        "processing_time_ms": elapsed_ms,
+    }
+    with open("logs/requests.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(log_entry, ensure_ascii=False) + "\n")
+
+    return result
