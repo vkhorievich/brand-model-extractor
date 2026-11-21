@@ -1,0 +1,21 @@
+services:
+  api:
+    build: .
+    container_name: brand-model-api
+    ports:
+      - "8000:8000"
+    environment:
+      - MODEL_CHECKPOINT_PATH=/app/artifacts/encoder_model/checkpoint.pt
+      - MODEL_MAX_LEN=64
+      - HF_HOME=/app/.hf_cache
+
+  web:
+    build: .
+    container_name: brand-model-web
+    command: streamlit run src/app.py --server.port 8501 --server.address 0.0.0.0
+    ports:
+      - "8501:8501"
+    environment:
+      - API_URL=http://api:8000
+    depends_on:
+      - api
