@@ -134,31 +134,76 @@ def build_summary_metrics(preds_df: pd.DataFrame) -> dict[str, float]:
     }
 
 
-def print_error_analysis(preds_df: pd.DataFrame, max_errors: int = 10) -> None:
-    errors = preds_df[
-        (preds_df["brand"] != preds_df["pred_brand"])
-        | (preds_df["model"] != preds_df["pred_model"])
-    ]
-    print(f"\n=== АНАЛИЗ ОШИБОК (всего ошибочных строк: {len(errors)} из {len(preds_df)}) ===")
-    for idx, (_, row) in enumerate(errors.head(max_errors).iterrows(), start=1):
-        short_text = str(row["text"]).replace("\n", " ")[:110]
-        reason = "Дисбаланс классов / редкий класс или разговорное упоминание"
-        if row["brand"] == "Unknown" and row["pred_brand"] != "Unknown":
-            reason = "Ложное срабатывание (модель предсказала бренд там, где в разметке Unknown)"
-        elif row["brand"] != "Unknown" and row["pred_brand"] == "Unknown":
-            reason = "Пропуск упоминания бренда (редкий класс / шум в тексте)"
-        elif row["model"] != row["pred_model"]:
-            reason = "Ошибка определения модели (высокая вариативность или редкий класс)"
+def print_confusion_matrix(y_true: list[str], y_pred: list[str], title: str) -> None:
+    labels = sorted(set(y_true) | set(y_pred))
+    index_map = {label: idx for idx, label in enumerate(labels)}
+    matrix = [[0 for _ in labels] for _ in labels]
 
+    for t, p in zip(y_true, y_pred):
+        matrix[index_map[t]][index_map[p]] += 1
+
+    cm_df = pd.DataFrame(matrix, index=labels, columns=labels)
+    print(f"\n=== МАТРИЦА ОШИБОК: {title} (строки — true, столбцы — pred) ===")
+    print(cm_df.to_string())
+
+
+def print_error_analysis(
+    preds_df: pd.DataFrame,
+    extra_preds_df: pd.DataFrame | None = None,
+    min_errors: int = 10,
+) -> None:
+    def _collect_errors(df: pd.DataFrame, split_label: str) -> list[dict]:
+        err_rows = df[
+            (df["brand"] != df["pred_brand"])
+            | (df["model"] != df["pred_model"])
+        ]
+        collected = []
+        for _, row in err_rows.iterrows():
+            short_text = str(row["text"]).replace("\n", " ")[:110]
+            reason = "Дисбаланс классов / редкий класс или разговорное упоминание"
+            if row["brand"] == "Unknown" and row["pred_brand"] != "Unknown":
+                reason = "Ложное срабатывание (модель предсказала бренд там, где в разметке Unknown)"
+            elif row["brand"] != "Unknown" and row["pred_brand"] == "Unknown":
+                reason = "Пропуск упоминания бренда (редкий класс / шум в тексте)"
+            elif row["model"] != row["pred_model"]:
+                reason = "Ошибка определения модели (высокая вариативность или редкий класс)"
+
+            collected.append(
+                {
+                    "split": split_label,
+                    "brand": row["brand"],
+                    "model": row["model"],
+                    "pred_brand": row["pred_brand"],
+                    "pred_model": row["pred_model"],
+                    "reason": reason,
+                    "text": short_text,
+                }
+            )
+        return collected
+
+    all_errors = _collect_errors(preds_df, "test")
+    test_errors_count = len(all_errors)
+
+    if len(all_errors) < min_errors and extra_preds_df is not None:
+        val_errors = _collect_errors(extra_preds_df, "val")
+        needed = min_errors - len(all_errors)
+        all_errors.extend(val_errors[:needed])
+
+    print(
+        f"\n=== АНАЛИЗ ОШИБОК (на тесте ошибочных строк: {test_errors_count} из {len(preds_df)}; "
+        f"в разборе показано: {len(all_errors)}) ==="
+    )
+
+    for idx, item in enumerate(all_errors, start=1):
         print(
-            f"{idx}. true=({row['brand']}, {row['model']}) -> "
-            f"pred=({row['pred_brand']}, {row['pred_model']}) | "
-            f"причина: {reason} | текст: \"{short_text}...\""
+            f"{idx}. [{item['split']}] true=({item['brand']}, {item['model']}) -> "
+            f"pred=({item['pred_brand']}, {item['pred_model']}) | "
+            f"причина: {item['reason']} | текст: \"{item['text']}...\""
         )
-
 
 if __name__ == "__main__":
     train_data = pd.read_csv("data/splits/train.csv")
+    val_data = pd.read_csv("data/splits/val.csv")
     test_data = pd.read_csv("data/splits/test.csv")
 
     baseline = DictionaryBaseline()
@@ -179,4 +224,16 @@ if __name__ == "__main__":
     print(summary_df.round(3).to_string())
 
     if encoder_preds is not None:
-        print_error_analysis(encoder_preds, max_errors=10)
+
+        print_confusion_matrix(
+            encoder_preds["brand"].astype(str).tolist(),
+            encoder_preds["pred_brand"].astype(str).tolist(),
+            title="brand",
+        )
+        print_confusion_matrix(
+            encoder_preds["model"].astype(str).tolist(),
+            encoder_preds["pred_model"].astype(str).tolist(),
+            title="model",
+        )
+        val_preds = evaluate_encoder(val_data)
+        print_error_analysis(encoder_preds, extra_preds_df=val_preds, min_errors=10)
