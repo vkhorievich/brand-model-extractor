@@ -3,7 +3,7 @@ import pandas as pd
 import torch
 import torch.nn as nn
 from transformers import AutoTokenizer, AutoModel
-from baseline import DictionaryBaseline, evaluate_exact_match
+from src.baseline import DictionaryBaseline, evaluate_exact_match
 
 os.environ.setdefault("HF_HOME", r"D:\hf_cache")
 
